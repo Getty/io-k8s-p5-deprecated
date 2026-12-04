@@ -12,12 +12,19 @@ use File::Spec;
 use File::Temp qw( tempdir );
 
 # t/02-name-guard.t, run against an INSTALLED IO::K8s, decides what that
-# IO-K8s ships from its .packlist. This test builds throwaway installation
-# trees and runs the guard against them, to pin that down:
+# IO-K8s ships from its .packlist and the $VERSION of each listed file. This
+# test builds throwaway installation trees and runs the guard against them,
+# to pin that down:
 #
 #   * a class file lying in the tree that no .packlist lists is left over from
 #     an older IO-K8s (an installer never deletes it) -- no collision;
-#   * a class file the .packlist lists IS shipped by IO-K8s -- collision;
+#   * a class file the .packlist lists that carries the installed IO::K8s's
+#     $VERSION IS shipped by IO-K8s -- collision;
+#   * a class file the .packlist lists that carries an older $VERSION is left
+#     over too: ExtUtils::Install keeps the .packlist entries of the release
+#     it upgrades from -- no collision;
+#   * a class file the .packlist lists that a tombstone overwrote says
+#     nothing about IO-K8s any more -- that comparison is skipped, with why;
 #   * without a .packlist there is nothing reliable to compare -- skip.
 
 my $ROOT = abs_path(dirname(__FILE__).'/..');
@@ -56,16 +63,29 @@ sub write_file {
   close $fh;
 }
 
+my $IO_K8S_VERSION = '9999.000';
+
+# The victim's file as whoever wrote it last leaves it. Every IO-K8s release
+# stamps its version into every module. The tombstone carries the installed
+# IO::K8s's version on purpose: the two distributions release in step, so a
+# version alone does not tell a tombstone from IO-K8s's own file.
+my %victim_by = (
+  current   => "package $package;\nour \$VERSION = '$IO_K8S_VERSION';\n1;\n",
+  older     => "package $package;\nour \$VERSION = '1.100';\n1;\n",
+  tombstone => "package $package;\nour \$VERSION = '$IO_K8S_VERSION';\n"
+    ."die __PACKAGE__.' is gone';\n",
+);
+
 # An installation tree as ExtUtils::MakeMaker leaves it: modules in lib,
 # .packlist in the arch directory beside it. $listed names the files the
-# .packlist lists besides IO/K8s.pm.
+# .packlist lists besides IO/K8s.pm; $by says who wrote the victim's file.
 sub install_tree {
-  my ( $listed ) = @_;
+  my ( $listed, $by ) = @_;
   my $tree = tempdir( CLEANUP => 1 );
   my ( $lib, $arch ) = ( $tree.'/lib', $tree.'/arch' );
-  write_file($lib.'/IO/K8s.pm', "package IO::K8s;\nour \$VERSION = '9999.000';\n1;\n");
-  # the file lies in the tree in every case: left over, or shipped
-  write_file($lib.'/'.$victim, "package $package;\nour \$VERSION = '1.100';\n1;\n");
+  write_file($lib.'/IO/K8s.pm', "package IO::K8s;\nour \$VERSION = '$IO_K8S_VERSION';\n1;\n");
+  # the file lies in the tree in every case: left over, shipped or overwritten
+  write_file($lib.'/'.$victim, $victim_by{$by});
   if ($listed) {
     write_file($arch.'/auto/IO/K8s/.packlist',
       join('', map { $lib.'/'.$_."\n" } 'IO/K8s.pm', @{$listed}));
@@ -83,7 +103,7 @@ sub run_guard {
 }
 
 {
-  my ( $status, $out ) = run_guard(install_tree([]));
+  my ( $status, $out ) = run_guard(install_tree([], 'older'));
   is($status, 0, 'a class file no .packlist lists is not a collision')
     or diag($out);
   like($out, qr/^ok \d+ - \Q$package\E is not shipped by IO-K8s$/m,
@@ -92,14 +112,32 @@ sub run_guard {
 }
 
 {
-  my ( $status, $out ) = run_guard(install_tree([ $victim ]));
-  isnt($status, 0, 'a class file the .packlist lists is a collision');
+  my ( $status, $out ) = run_guard(install_tree([ $victim ], 'current'));
+  isnt($status, 0,
+    'a listed class file with the installed IO::K8s version is a collision');
   like($out, qr/\Q$package\E is shipped by BOTH distributions/,
     'the collision names the class') or diag($out);
 }
 
 {
-  my ( $status, $out ) = run_guard(install_tree(undef));
+  # an upgrade from an IO-K8s that shipped the name: the entry stays
+  my ( $status, $out ) = run_guard(install_tree([ $victim ], 'older'));
+  is($status, 0, 'a listed class file an older IO-K8s left is not a collision')
+    or diag($out);
+  like($out, qr/^ok \d+ - \Q$package\E is not shipped by IO-K8s$/m,
+    'the guard compared the class') or diag($out);
+}
+
+{
+  my ( $status, $out ) = run_guard(install_tree([ $victim ], 'tombstone'));
+  is($status, 0, 'a listed class file a tombstone overwrote does not fail')
+    or diag($out);
+  like($out, qr/^ok \d+ # skip \Q$package\E: .*tombstone/m,
+    'its comparison is skipped and says why') or diag($out);
+}
+
+{
+  my ( $status, $out ) = run_guard(install_tree(undef, 'older'));
   is($status, 0, 'an installed IO::K8s without a .packlist does not fail');
   like($out, qr/^1\.\.0 # SKIP .*no \.packlist/m,
     'it skips and says why') or diag($out);
