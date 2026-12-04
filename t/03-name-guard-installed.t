@@ -3,12 +3,12 @@ use strict;
 use warnings;
 use Test::More;
 
+use Config;
 use Cwd qw( abs_path );
 use File::Basename qw( dirname );
 use File::Copy qw( copy );
 use File::Find ();
 use File::Path qw( make_path );
-use File::Spec;
 use File::Temp qw( tempdir );
 
 # t/02-name-guard.t, run against an INSTALLED IO::K8s, decides what that
@@ -28,6 +28,20 @@ use File::Temp qw( tempdir );
 #   * without a .packlist there is nothing reliable to compare -- skip.
 
 my $ROOT = abs_path(dirname(__FILE__).'/..');
+my $LIB  = $ROOT.'/lib';
+
+# Every file below lib/, relative to it and always with "/" -- the way the
+# guard names them. (File::Spec->abs2rel answers with "\" on MSWin32.)
+my @lib_files;
+File::Find::find(
+  {
+    no_chdir => 1,
+    wanted   => sub {
+      push @lib_files, substr($File::Find::name, length($LIB) + 1) if -f $_;
+    },
+  },
+  $LIB,
+);
 
 # A copy of lib/ and the guard in a directory of their own, so that neither a
 # sibling io-k8s-p5 checkout nor IO_K8S_LIB can answer instead of the tree.
@@ -35,22 +49,13 @@ my $dist = tempdir( CLEANUP => 1 ).'/dist';
 make_path($dist.'/t');
 copy($ROOT.'/t/02-name-guard.t', $dist.'/t/02-name-guard.t')
   or BAIL_OUT('cannot copy the guard: '.$!);
-File::Find::find(
-  {
-    no_chdir => 1,
-    wanted   => sub {
-      my $rel = File::Spec->abs2rel($File::Find::name, $ROOT);
-      if (-d $File::Find::name) { make_path($dist.'/'.$rel) }
-      else { copy($File::Find::name, $dist.'/'.$rel) or BAIL_OUT("copy $rel: $!") }
-    },
-  },
-  $ROOT.'/lib',
-);
+for my $rel (@lib_files) {
+  make_path(dirname($dist.'/lib/'.$rel));
+  copy($LIB.'/'.$rel, $dist.'/lib/'.$rel) or BAIL_OUT('copy lib/'.$rel.': '.$!);
+}
 
-# A tombstone name to play with: first one in lib/.
-my ( $victim ) = sort grep { m{^IO/K8s/(?!Deprecated\.pm)} }
-  map { File::Spec->abs2rel($_, $ROOT.'/lib') }
-  glob($ROOT.'/lib/IO/K8s/Api/*/*/*.pm');
+# A tombstone name to play with: first one in lib/IO/K8s/Api/*/*/.
+my ( $victim ) = sort grep { m{^IO/K8s/Api/[^/]+/[^/]+/[^/]+\.pm\z} } @lib_files;
 BAIL_OUT('no tombstone found in lib/') unless $victim;
 ( my $package = $victim ) =~ s{/}{::}g;
 $package =~ s/\.pm\z//;
@@ -96,9 +101,11 @@ sub install_tree {
 
 sub run_guard {
   my ( $lib, $arch ) = @_;
-  local $ENV{PERL5LIB} = join(':', $lib, $arch);
+  local $ENV{PERL5LIB} = join($Config{path_sep}, $lib, $arch);
   delete local $ENV{IO_K8S_LIB};
-  my $out = qx{ cd "$dist" && "$^X" -I"$dist/lib" t/02-name-guard.t 2>&1 };
+  # The guard finds its distribution from its own path. No "cd" first:
+  # cmd.exe does not change drives with it, and TEMP may be on another one.
+  my $out = qx{"$^X" -I"$dist/lib" "$dist/t/02-name-guard.t" 2>&1};
   return ( $? >> 8, $out );
 }
 
