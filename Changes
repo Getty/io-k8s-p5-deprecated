@@ -1,5 +1,7 @@
 Revision history for IO-K8s-Deprecated
 
+{{$NEXT}}
+
 1.114     2026-12-29 21:23:57Z
 
     * The name guard (t/02-name-guard.t) counts a file of an installed
